@@ -208,7 +208,15 @@ def parse_response(content: str) -> dict:
     return result
 
 
-def review(blind_path: Path, output: Path, project: Path) -> None:
+def review(
+    blind_path: Path,
+    output: Path,
+    project: Path,
+    *,
+    prompts: dict[str, str] = PROMPTS,
+    sample_size: int = 60,
+    remind_schema_on_retry: bool = False,
+) -> None:
     import torch
 
     sys.path.insert(0, str(project))
@@ -216,9 +224,12 @@ def review(blind_path: Path, output: Path, project: Path) -> None:
 
     packet = load_json(blind_path)
     items = packet["items"]
-    assert len(items) == 60 and len({item["id"] for item in items}) == 60
-    assert all(set(item) == {"id", "title", "description"} for item in items)
-    assert packet["prompts"] == PROMPTS
+    if len(items) != sample_size or len({item["id"] for item in items}) != sample_size:
+        raise ValueError(f"Expected {sample_size} unique blind items")
+    if any(set(item) != {"id", "title", "description"} for item in items):
+        raise ValueError("Blind items may only contain ID, title, and description")
+    if packet["prompts"] != prompts:
+        raise ValueError("Blind packet prompts do not match the experiment")
     reviewer = HuggingFaceAttributeExtractor()
     reviewer.config.update(model=MODEL, revision=MODEL_REVISION, quantization="nf4")
     reviewer._ensure_loaded()
@@ -251,6 +262,7 @@ def review(blind_path: Path, output: Path, project: Path) -> None:
         return tokenizer.batch_decode(generated[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
 
     completed = 0
+    total = len(items) * len(prompts) * len(SEEDS)
     for condition, system in packet["prompts"].items():
         for pass_number, seed in enumerate(SEEDS, 1):
             for start in range(0, len(items), BATCH_SIZE):
@@ -272,11 +284,35 @@ def review(blind_path: Path, output: Path, project: Path) -> None:
                                 if attempt == 4:
                                     raise ValueError(f"Invalid review after four attempts: {item['id']}") from exc
                                 retry_seed = seed + 1000 * attempt + start + index
-                                content = generate([item], system, retry_seed)[0]
+                                retry_prompt = system
+                                if remind_schema_on_retry:
+                                    retry_prompt += (
+                                        "\n\nOutput format reminder: return only a JSON object "
+                                        'with fields "outcome" and "reason". The "outcome" value '
+                                        f"must be exactly one of {json.dumps(OUTCOMES)}. "
+                                        'The "reason" must be a non-empty sentence.'
+                                    )
+                                content = generate([item], retry_prompt, retry_seed)[0]
                         decisions.append({"id": item["id"], "attempts": attempt, **decision})
                     write_json(path, {"blind_sha256": blind_hash, "decisions": decisions})
                 completed += len(group)
-                print(f"{condition} pass {pass_number} | {completed}/240", flush=True)
+                print(f"{condition} pass {pass_number} | {completed}/{total}", flush=True)
+
+
+def load_pass(decision_dir: Path, condition: str, number: int,
+              blind_sha256: str, expected_ids: set[str]) -> dict[str, dict]:
+    rows = {}
+    for path in sorted(decision_dir.glob(f"{condition}-{number}-*.json")):
+        data = load_json(path)
+        if data["blind_sha256"] != blind_sha256:
+            raise ValueError(f"Invalid packet fingerprint: {path}")
+        for row in data["decisions"]:
+            if row["id"] in rows or row["outcome"] not in OUTCOMES or not row["reason"].strip():
+                raise ValueError(f"Invalid or duplicate decision: {row}")
+            rows[row["id"]] = row
+    if set(rows) != expected_ids:
+        raise ValueError(f"Incomplete decision pass: {condition} {number}")
+    return rows
 
 
 def score(packet_dir: Path, decision_dir: Path) -> dict:
@@ -289,20 +325,10 @@ def score(packet_dir: Path, decision_dir: Path) -> dict:
     result: dict = {"conditions": {}, "boundary_cases": [], "controls": [], "scope_cases": []}
     reviews = {}
     for condition in PROMPTS:
-        passes = []
-        for number in (1, 2):
-            rows = {}
-            for path in sorted(decision_dir.glob(f"{condition}-{number}-*.json")):
-                data = load_json(path)
-                if data["blind_sha256"] != manifest["blind_sha256"]:
-                    raise ValueError(f"Invalid packet fingerprint: {path}")
-                for row in data["decisions"]:
-                    if row["id"] in rows or row["outcome"] not in OUTCOMES or not row["reason"].strip():
-                        raise ValueError(f"Invalid or duplicate decision: {row}")
-                    rows[row["id"]] = row
-            if set(rows) != expected_ids:
-                raise ValueError(f"Incomplete decision pass: {condition} {number}")
-            passes.append(rows)
+        passes = [
+            load_pass(decision_dir, condition, number, manifest["blind_sha256"], expected_ids)
+            for number in range(1, len(SEEDS) + 1)
+        ]
         reviews[condition] = passes
         pair = lambda item: [rows[item["id"]]["outcome"] for rows in passes]
         boundary_pairs = [pair(item) for item in groups["boundary"]]
